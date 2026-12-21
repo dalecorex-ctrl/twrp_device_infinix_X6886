@@ -87,9 +87,19 @@ Return<void> BootControl::markBootSuccessful(markBootSuccessful_cb _hidl_cb) {
 
 Return<void> BootControl::setActiveBootSlot(uint32_t slot, setActiveBootSlot_cb _hidl_cb) {
     struct CommandResult cr;
-    if (impl_.SetActiveBootSlot(slot) && implext_.SetBootRegionSlot(slot)) {
-        cr.success = true;
-        cr.errMsg = "Success";
+    const uint32_t previous_slot = impl_.GetActiveBootSlot();
+    if (impl_.IsValidSlot(slot) && impl_.IsValidSlot(previous_slot) &&
+        impl_.SetActiveBootSlot(slot)) {
+        if (implext_.SetBootRegionSlot(slot)) {
+            cr.success = true;
+            cr.errMsg = "Success";
+        } else {
+            if (!impl_.SetActiveBootSlot(previous_slot)) {
+                LOG(ERROR) << "Failed to restore active slot after boot-region update failed";
+            }
+            cr.success = false;
+            cr.errMsg = "Operation failed";
+        }
     } else {
         cr.success = false;
         cr.errMsg = "Operation failed";

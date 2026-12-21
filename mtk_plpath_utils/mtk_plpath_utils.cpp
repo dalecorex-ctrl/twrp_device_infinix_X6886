@@ -1,25 +1,16 @@
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
 #include <fcntl.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <sys/ioctl.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <time.h>
+#include <memory>
+#include <string>
+#include <string.h>
 #include <unistd.h>
 
-#include <chrono>
-#include <ctime>
-#include <iostream>
-#include <map>
-#include <thread>
-
 #include <android-base/file.h>
-#include <android-base/strings.h>
-#include <android-base/unique_fd.h>
 #include <libdm/dm.h>
 #include <log/log.h>
 
-using namespace std::literals::string_literals;
 using namespace android::dm;
 
 #define NAME_PL_A "pl_a"
@@ -27,32 +18,31 @@ using namespace android::dm;
 
 #define UFS_PL_A "/dev/block/sda"
 #define UFS_PL_B "/dev/block/sdb"
-#define UFS_DEV "/sys/class/block/sda/uevent"
 #define LINK_PL_A "/dev/block/by-name/preloader_raw_a"
 #define LINK_PL_B "/dev/block/by-name/preloader_raw_b"
 #define LINK1_PL_A "/dev/block/platform/bootdevice/by-name/preloader_raw_a"
 #define LINK1_PL_B "/dev/block/platform/bootdevice/by-name/preloader_raw_b"
-#define DM_BLK_SIZE (512)
 
-#define PLHEAD "MMM"
 #define UFSHEAD "UFS"
 #define EMMCHEAD "EMMC"
 #define COMBOHEAD "COMB"
-#define EMMCHSZ (0x800)
-#define UFSHSZ (0x1000)
-#define BLKSZ (512)
+#define EMMCHSZ 0x800
+#define UFSHSZ 0x1000
+#define BLK_SIZE 512
 
-static int create_dm(const char* device, const char* name, std::string* path, int start_blk,
-                     int blk_cnt) {
+static int create_dm(const char* device, const char* name, std::string* path,
+                     uint64_t start_blk, uint64_t blk_cnt) {
   DmTable table;
   std::unique_ptr<DmTarget> target;
 
-  if (!device || !name) {
-    ALOGE("%s device or name is null\n", __func__);
+  if (!device || !name || !path || blk_cnt == 0) {
+    ALOGE("%s received invalid arguments", __func__);
     return 1;
   }
 
-  ALOGD("create_dm dev: %s, name %s, start %d, blks %d\n", device, name, start_blk, blk_cnt);
+  ALOGD("create_dm dev: %s, name %s, start %llu, blks %llu", device, name,
+        static_cast<unsigned long long>(start_blk),
+        static_cast<unsigned long long>(blk_cnt));
   target = std::make_unique<DmTargetLinear>(0, blk_cnt, device, start_blk);
   if (!table.AddTarget(std::move(target))) {
     ALOGE("Add target fail(%s)", strerror(errno));
@@ -67,86 +57,116 @@ static int create_dm(const char* device, const char* name, std::string* path, in
   return 0;
 }
 
-static void create_pl_link(std::string link, std::string devpath) {
+static bool create_pl_link(const std::string& link, const std::string& devpath) {
   std::string link_path;
 
-  if (android::base::Readlink(link, &link_path) && link_path != devpath) {
+  if (android::base::Readlink(link, &link_path)) {
+    if (link_path == devpath) return true;
+
     ALOGE("Remove symlink %s links to: %s", link.c_str(), link_path.c_str());
-    if (!android::base::RemoveFileIfExists(link))
+    if (!android::base::RemoveFileIfExists(link)) {
       ALOGE("Cannot remove symlink %s", strerror(errno));
+      return false;
+    }
   }
 
-  if (symlink(devpath.c_str(), link.c_str()))
+  if (symlink(devpath.c_str(), link.c_str())) {
     ALOGE("Failed to symlink %s to %s (%s)", devpath.c_str(), link.c_str(), strerror(errno));
+    return false;
+  }
+  return true;
+}
+
+static bool get_pl_info(const char* device, uint64_t* start_blk, uint64_t* blk_cnt) {
+  int fd = open(device, O_RDONLY);
+  if (fd < 0) {
+    ALOGE("Cannot open %s (%s)", device, strerror(errno));
+    return false;
+  }
+
+  const off_t pl_size = lseek(fd, 0, SEEK_END);
+  if (pl_size < 0) {
+    ALOGE("Cannot get size of %s (%s)", device, strerror(errno));
+    close(fd);
+    return false;
+  }
+
+  char header[sizeof(EMMCHEAD) - 1];
+  const ssize_t header_size = pread(fd, header, sizeof(header), 0);
+  close(fd);
+  if (header_size != static_cast<ssize_t>(sizeof(header))) {
+    ALOGE("Cannot read preloader header from %s", device);
+    return false;
+  }
+
+  uint64_t header_size_bytes;
+  if (!strncmp(header, EMMCHEAD, strlen(EMMCHEAD))) {
+    header_size_bytes = EMMCHSZ;
+  } else if (!strncmp(header, UFSHEAD, strlen(UFSHEAD)) ||
+             !strncmp(header, COMBOHEAD, strlen(COMBOHEAD))) {
+    header_size_bytes = UFSHSZ;
+  } else {
+    ALOGE("Invalid preloader header on %s", device);
+    return false;
+  }
+
+  if (static_cast<uint64_t>(pl_size) <= header_size_bytes) {
+    ALOGE("Preloader partition %s is too small", device);
+    return false;
+  }
+
+  *start_blk = header_size_bytes / BLK_SIZE;
+  *blk_cnt = static_cast<uint64_t>(pl_size) / BLK_SIZE - *start_blk;
+  if (*blk_cnt == 0) {
+    ALOGE("Preloader partition %s has no usable blocks", device);
+    return false;
+  }
+
+  return true;
+}
+
+static void remove_pl_link(const std::string& link, const std::string& devpath) {
+  std::string link_path;
+  if (android::base::Readlink(link, &link_path) && link_path == devpath &&
+      !android::base::RemoveFileIfExists(link)) {
+    ALOGE("Cannot remove symlink %s (%s)", link.c_str(), strerror(errno));
+  }
+}
+
+static void delete_dm(DeviceMapper& dm, const char* name) {
+  if (!dm.DeleteDevice(name))
+    ALOGE("Cannot delete device %s (%s)", name, strerror(errno));
 }
 
 int create_pl_path(void) {
-  int start_blk, blk_cnt, fd;
-  off_t pl_size;
-  char header_desc[5];
-  std::string path_a, path_b, link_path, dev_path, link;
+  uint64_t start_blk_a, blk_cnt_a, start_blk_b, blk_cnt_b;
+  std::string path_a, path_b;
   DeviceMapper& dm = DeviceMapper::Instance();
-  ssize_t sz = 0;
 
-  
-  fd = open(UFS_PL_A, O_RDONLY);
-  if (fd < 0) {
-    ALOGE("Cannot open %s (%s)", UFS_PL_A, strerror(errno));
+  if (!get_pl_info(UFS_PL_A, &start_blk_a, &blk_cnt_a) ||
+      !get_pl_info(UFS_PL_B, &start_blk_b, &blk_cnt_b)) {
     return 1;
   }
 
-  pl_size = lseek(fd, 0, SEEK_END);
-  if (pl_size < 0) {
-    ALOGE("lseek fail (%s)", strerror(errno));
-    close(fd);
+  if (create_dm(UFS_PL_A, NAME_PL_A, &path_a, start_blk_a, blk_cnt_a) != 0) {
+    return 1;
+  }
+  if (create_dm(UFS_PL_B, NAME_PL_B, &path_b, start_blk_b, blk_cnt_b) != 0) {
+    delete_dm(dm, NAME_PL_A);
     return 1;
   }
 
-  ALOGD("pl_size: %ld\n", pl_size);
-  blk_cnt = pl_size / DM_BLK_SIZE;
-
-  if (lseek(fd, 0, SEEK_SET)) {
-    ALOGE("lseek to head fail(%s)\n", strerror(errno));
-    close(fd);
+  if (!create_pl_link(LINK_PL_A, path_a) || !create_pl_link(LINK_PL_B, path_b) ||
+      !create_pl_link(LINK1_PL_A, path_a) || !create_pl_link(LINK1_PL_B, path_b)) {
+    remove_pl_link(LINK_PL_A, path_a);
+    remove_pl_link(LINK_PL_B, path_b);
+    remove_pl_link(LINK1_PL_A, path_a);
+    remove_pl_link(LINK1_PL_B, path_b);
+    delete_dm(dm, NAME_PL_B);
+    delete_dm(dm, NAME_PL_A);
     return 1;
   }
 
-  if ((sz = read(fd, header_desc, sizeof(header_desc))) < 0) {
-    ALOGE("read fail(%s)", strerror(errno));
-    close(fd);
-    return 1;
-  }
-  if (sz != sizeof(header_desc)) ALOGE("%s size is not header_desc\n", __func__);
-
-  close(fd);
-
-  header_desc[sizeof(header_desc) - 1] = 0;
-  if (!strncmp(header_desc, EMMCHEAD, strlen(EMMCHEAD))) {
-    start_blk = EMMCHSZ / BLKSZ;
-  } else if (!strncmp(header_desc, UFSHEAD, strlen(UFSHEAD)) ||
-             !strncmp(header_desc, COMBOHEAD, strlen(COMBOHEAD))) {
-    start_blk = UFSHSZ / BLKSZ;
-  } else {
-    ALOGE("Invalid header %s", header_desc);
-    return 1;
-  }
-
-  blk_cnt -= start_blk;
-  
-  if (create_dm(UFS_PL_A, NAME_PL_A, &path_a, start_blk, blk_cnt) != 0) {
-    return 1;
-  }
-  if (create_dm(UFS_PL_B, NAME_PL_B, &path_b, start_blk, blk_cnt) != 0) {
-    if (dm.DeleteDevice(UFS_PL_A))
-      ALOGE("Cannot delete device %s (%s)", NAME_PL_A, strerror(errno));
-    return 1;
-  }
-  
-
-  create_pl_link(LINK_PL_A, path_a);
-  create_pl_link(LINK_PL_B, path_b);
-  create_pl_link(LINK1_PL_A, path_a);
-  create_pl_link(LINK1_PL_B, path_b);
   return 0;
 }
 
