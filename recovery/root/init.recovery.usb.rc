@@ -50,8 +50,8 @@ on boot
     chown root system /sys/class/android_usb/android0/iSerial
 
     #SDD: add multi device name by lijia.chen 2020.08.10 start
-    chmod a+x config/usb_gadget/g1
-    chmod a+x config/usb_gadget/g1/strings/0x409
+    chmod a+x /config/usb_gadget/g1
+    chmod a+x /config/usb_gadget/g1/strings/0x409
     chmod 0666 /config/usb_gadget/g1/strings/0x409/product
     #SDD: add multi device name by lijia.chen 2020.08.10 end
 
@@ -103,7 +103,7 @@ on property:sys.usb.config=sideload && property:sys.usb.configfs=1
     setprop sys.usb.pid 0xD001
     start adbd
 
-on property:sys.usb.ffs.ready=1 && property:sys.usb.config=adb && property:sys.usb.configfs=1
+on property:sys.usb.ffs.ready=1 && property:sys.usb.config=sideload && property:sys.usb.configfs=1
     write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "adb"
     write /config/usb_gadget/g1/idVendor ${sys.usb.vid}
     write /config/usb_gadget/g1/idProduct ${sys.usb.pid}
@@ -117,7 +117,7 @@ on property:sys.usb.config=fastboot && property:sys.usb.configfs=1
     setprop sys.usb.pid 0x4EE0
     start fastbootd
 
-on property:sys.usb.ffs.ready=1 && property:sys.usb.config=adb && property:sys.usb.configfs=1
+on property:sys.usb.ffs.ready=1 && property:sys.usb.config=fastboot && property:sys.usb.configfs=1
     write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "fastboot"
     write /config/usb_gadget/g1/idVendor ${sys.usb.vid}
     write /config/usb_gadget/g1/idProduct ${sys.usb.pid}

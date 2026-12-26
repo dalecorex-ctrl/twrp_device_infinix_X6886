@@ -31,3 +31,8 @@ tr_theme			/tr_theme		auto		ro																	wait,slotselect,logical,nofail
 
 # Use tranfs as cache
 /dev/block/by-name/tranfs	/cache			ext4		noatime,nosuid,nodev,discard														wait,check,formattable
+
+# Removable storage
+/devices/platform/soc/11240000.mmc*		auto	auto	defaults	voldmanaged=sdcard1:auto
+/devices/platform/soc/soc:odm/11230000.msdc*	auto	auto	defaults	voldmanaged=sdcard1:auto
+/devices/platform/soc/mt_usb*			auto	vfat	defaults	voldmanaged=usbotg:auto
